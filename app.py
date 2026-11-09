@@ -34,6 +34,7 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 import requests
@@ -83,6 +84,12 @@ SUMMARY_SINGLE_PASS_CHARS = 60_000
 SUMMARY_MODEL = "google/gemini-2.5-flash-lite"
 GROQ_MODEL = "whisper-large-v3"
 TRANSCRIBE_CONCURRENCY = 5
+
+# YouTube transcript cache (Supabase REST, service-role only — never logged).
+SUPABASE_URL = (
+    os.getenv("SUPABASE_URL") or os.getenv("NEXT_PUBLIC_SUPABASE_URL") or ""
+).rstrip("/")
+SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY") or ""
 
 ALLOWED_EXTENSIONS = {
     ".mp3", ".wav", ".m4a", ".m4b", ".aac", ".ogg", ".oga",
@@ -1042,12 +1049,38 @@ def _yt_sub_lang_rank(filename: str) -> int:
     return 3
 
 
+def _yt_video_id(url: str) -> Optional[str]:
+    """Stable 11-char YouTube ID from any common link shape:
+    youtu.be/ID, watch?v=ID, /shorts/ID, /embed/ID, /live/ID.
+    Used as the transcript-cache key (raw URLs vary for the same video)."""
+    try:
+        p = urlparse((url or "").strip())
+    except Exception:
+        return None
+    host = (p.netloc or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    v = ""
+    if host == "youtu.be":
+        v = p.path.strip("/").split("/")[0]
+    elif host.endswith("youtube.com"):
+        if p.path.startswith("/watch"):
+            v = (parse_qs(p.query).get("v") or [""])[0]
+        else:
+            for prefix in ("/shorts/", "/embed/", "/live/"):
+                if prefix in p.path:
+                    v = p.path.split(prefix, 1)[1].split("/")[0]
+                    break
+    v = (v or "").strip()
+    return v if len(v) == 11 else None
+
+
 def _yt_fetch_subtitles(url: str, out_dir: str) -> List[Path]:
     """Manual subs first, then auto-generated ones (ar → fr → en preference)."""
     cmd = [
         "yt-dlp", "--skip-download",
         "--write-subs", "--write-auto-subs",
-        "--sub-langs", "ar.*,fr.*,en.*",
+        "--sub-langs", "ar,fr,en,ar-orig,fr-orig,en-orig",
         "--sub-format", "vtt/srt/best",
         "--no-playlist", "--no-warnings", "--quiet",
         "-o", str(Path(out_dir) / "yt.%(ext)s"),
@@ -1067,21 +1100,19 @@ def _yt_fetch_subtitles(url: str, out_dir: str) -> List[Path]:
 
 
 def _yt_fetch_title(url: str) -> Optional[str]:
-    """Metadata-only title lookup (fast single yt-dlp pass)."""
+    """Title via the public oEmbed endpoint — zero yt-dlp runs, zero proxy
+    traffic (saves ~1–3 MB per call; oEmbed is not IP-blocked on datacenter
+    ranges, unlike the extraction endpoints)."""
     try:
-        proc = subprocess.run(
-            ["yt-dlp", "--skip-download", "--no-playlist", "--no-warnings",
-             "--quiet", "--print", "%(title)s", *_YT_GLOBAL_ARGS, url],
-            capture_output=True, text=True, timeout=90,
+        r = requests.get(
+            "https://www.youtube.com/oembed",
+            params={"url": url, "format": "json"},
+            timeout=10,
         )
-        if proc.returncode == 0:
-            first = (proc.stdout or "").strip().splitlines()
-            if first and first[0].strip():
-                return first[0].strip()[:120]
-        else:
-            log.warning("[yt] title fetch rc=%s: %s", proc.returncode, (proc.stderr or "")[-200:])
+        if r.ok:
+            return ((r.json().get("title") or "").strip()[:120]) or None
     except Exception as exc:
-        log.warning("yt title fetch failed: %s", exc)
+        log.warning("yt oembed failed: %s", exc)
     return None
 
 
@@ -1089,22 +1120,7 @@ def _yt_fetch_title(url: str) -> Optional[str]:
 async def youtube_title(url: str = ""):
     """Video title lookup for the AI dialog's title prefill."""
     params_url = (url or "").strip()
-    try:
-        from urllib.parse import parse_qs, urlparse
-
-        p = urlparse(params_url)
-        v = ""
-        if "youtu.be" in p.netloc.lower():
-            v = p.path.strip("/").split("/")[0]
-        elif "youtube.com" in p.netloc.lower():
-            v = (parse_qs(p.query).get("v") or [None])[0] or ""
-            if not v and "/shorts/" in p.path:
-                v = p.path.split("/shorts/")[1].split("/")[0]
-        if not v or len(v) != 11:
-            raise HTTPException(status_code=400, detail="Lien YouTube invalide.")
-    except HTTPException:
-        raise
-    except Exception:
+    if not _yt_video_id(params_url):
         raise HTTPException(status_code=400, detail="Lien YouTube invalide.")
 
     title = await asyncio.to_thread(_yt_fetch_title, params_url)
@@ -1169,20 +1185,139 @@ _YT_GLOBAL_ARGS: List[str] = []  # populated at startup (cookies)
 
 @app.on_event("startup")
 def _init_yt_args() -> None:
-    _YT_GLOBAL_ARGS.extend(_yt_cookie_args())
-    env_file = os.getenv("YOUTUBE_COOKIES_FILE")
-    raw = os.getenv("YOUTUBE_COOKIES")
-    if _YT_GLOBAL_ARGS:
-        log.info("[startup] yt-dlp cookies enabled via %s", _YT_GLOBAL_ARGS[-1])
-    elif env_file:
-        log.warning(
-            "[startup] YOUTUBE_COOKIES_FILE set to %r but the file was not found inside the container — cookies DISABLED",
-            env_file,
-        )
-    elif raw:
-        log.warning("[startup] YOUTUBE_COOKIES set but could not be written to temp file — cookies DISABLED")
+    cookie_args = _yt_cookie_args()
+    _YT_GLOBAL_ARGS.extend(cookie_args)
+    if cookie_args:
+        log.info("[startup] yt-dlp cookies enabled via %s", cookie_args[-1])
     else:
         log.info("[startup] no YouTube cookies configured")
+        env_file = os.getenv("YOUTUBE_COOKIES_FILE")
+        raw = os.getenv("YOUTUBE_COOKIES")
+        if env_file:
+            log.warning(
+                "[startup] YOUTUBE_COOKIES_FILE set to %r but the file was not found inside the container — cookies DISABLED",
+                env_file,
+            )
+        elif raw:
+            log.warning("[startup] YOUTUBE_COOKIES set but could not be written to temp file — cookies DISABLED")
+    proxy = os.getenv("YT_PROXY")
+    if proxy:
+        # Residential proxy (pay-per-GB). NEVER log it — it embeds credentials.
+        _YT_GLOBAL_ARGS.extend(["--proxy", proxy, "--retries", "2", "--extractor-retries", "2"])
+        log.info("[startup] yt-dlp proxy enabled")
+
+
+# ── YouTube transcript cache (Supabase REST, service role) ───────────────────
+# Goal: the same video must NEVER hit YouTube, the proxy or the AI pipeline
+# twice. Errors and empty transcripts are never cached (callers guard this).
+
+
+def _cache_ready() -> bool:
+    return bool(SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY)
+
+
+def _cache_headers() -> Dict[str, str]:
+    return {
+        "apikey": SUPABASE_SERVICE_ROLE_KEY,
+        "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
+    }
+
+
+async def _cache_get(video_id: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Cached transcript row for a video_id — None on miss or any failure
+    (a cache problem must never break the job)."""
+    if not video_id or not _cache_ready():
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=8) as client:
+            resp = await client.get(
+                f"{SUPABASE_URL}/rest/v1/youtube_transcript_cache",
+                params={"video_id": f"eq.{video_id}", "select": "*"},
+                headers=_cache_headers(),
+            )
+            if resp.status_code == 200:
+                rows = resp.json()
+                if isinstance(rows, list) and rows:
+                    return rows[0]
+            else:
+                # e.g. 404 = table/migration missing, 401 = bad service key
+                log.warning("yt cache get: HTTP %s (cache skipped)", resp.status_code)
+    except Exception as exc:
+        log.warning("yt cache get failed: %s", exc)
+    return None
+
+
+async def _cache_put(
+    video_id: str,
+    *,
+    title: Optional[str],
+    lang: Optional[str],
+    source: str,
+    transcript: str,
+    summary: Optional[str],
+) -> None:
+    """Upsert a SUCCESSFUL result (merge-duplicates on video_id). Best-effort."""
+    text = (transcript or "").strip()
+    if not video_id or not text or not _cache_ready():
+        return
+    try:
+        async with httpx.AsyncClient(timeout=8) as client:
+            resp = await client.post(
+                f"{SUPABASE_URL}/rest/v1/youtube_transcript_cache",
+                json=[{
+                    "video_id": video_id,
+                    "title": (title or "").strip() or None,
+                    "lang": lang,
+                    "source": source,
+                    "transcript": text,
+                    "summary": summary,
+                    "char_count": len(text),
+                }],
+                headers={
+                    **_cache_headers(),
+                    "Prefer": "resolution=merge-duplicates,return=minimal",
+                },
+            )
+            if resp.status_code not in (200, 201, 204):
+                log.warning("yt cache put failed: HTTP %s", resp.status_code)
+    except Exception as exc:
+        log.warning("yt cache put failed: %s", exc)
+
+
+async def _cache_touch(video_id: Optional[str]) -> None:
+    """hit_count += 1 and last_hit_at = now() — atomic via RPC (PostgREST
+    PATCH cannot increment a column). Best-effort."""
+    if not video_id or not _cache_ready():
+        return
+    try:
+        async with httpx.AsyncClient(timeout=8) as client:
+            resp = await client.post(
+                f"{SUPABASE_URL}/rest/v1/rpc/touch_youtube_transcript_cache",
+                json={"p_video_id": video_id},
+                headers=_cache_headers(),
+            )
+            if resp.status_code not in (200, 204):
+                log.warning("yt cache touch failed: HTTP %s", resp.status_code)
+    except Exception as exc:
+        log.warning("yt cache touch failed: %s", exc)
+
+
+async def _cache_patch_summary(video_id: Optional[str], summary: str) -> None:
+    """Backfill a summary generated lazily on a later cache hit. Best-effort."""
+    if not video_id or not (summary or "").strip() or not _cache_ready():
+        return
+    try:
+        async with httpx.AsyncClient(timeout=8) as client:
+            resp = await client.patch(
+                f"{SUPABASE_URL}/rest/v1/youtube_transcript_cache",
+                params={"video_id": f"eq.{video_id}"},
+                json={"summary": summary.strip()},
+                headers={**_cache_headers(), "Prefer": "return=minimal"},
+            )
+            if resp.status_code not in (200, 201, 204):
+                log.warning("yt cache summary patch failed: HTTP %s", resp.status_code)
+    except Exception as exc:
+        log.warning("yt cache summary patch failed: %s", exc)
 
 
 @app.get("/youtube-to-pdf")
@@ -1199,11 +1334,22 @@ async def youtube_to_pdf(
     progress.engage()
     started = time.time()
 
+    # Cache key: the stable 11-char video ID — never the raw URL (the same
+    # video can be linked as watch?v=…, youtu.be/…, /shorts/…, /embed/…).
+    video_id = _yt_video_id(url)
+    cached = await _cache_get(video_id) if video_id else None
+    cache_hit = bool(cached and (cached.get("transcript") or "").strip())
+
     def _yt_download() -> Tuple[str, Dict[str, Any]]:
         out_dir = tempfile.mkdtemp(prefix="yt_")
         template = str(Path(out_dir) / "yt.%(ext)s")
         cmd = [
             "yt-dlp", "-x", "--audio-format", "mp3", "--audio-quality", "5",
+            # Low-bitrate source audio (~48 kbps vs 128+): proxy traffic is
+            # pay-per-GB, so ≈20 MB/hour instead of ≈55 MB. Whisper only needs
+            # 16 kHz mono anyway. If Arabic transcription quality suffers,
+            # switch to "ba[abr<=96]/worstaudio".
+            "-f", "worstaudio[abr>=45]/bestaudio",
             "--no-playlist", "--no-progress",
             "-o", template, url,
             "--max-filesize", str(MAX_FILE_SIZE),
@@ -1224,68 +1370,117 @@ async def youtube_to_pdf(
         return str(files[0]), {"out_dir": out_dir}
 
     try:
-        # ── Fast path: subtitles (perfect quality, no IA cost) ─────────────────
-        progress.emit("subtitles", "Recherche de sous-titres YouTube…", pct=10)
-        subs_dir = tempfile.mkdtemp(prefix="yt_subs_")
-        candidates = await asyncio.to_thread(_yt_fetch_subtitles, url, subs_dir)
-        cleanup: List[str] = [str(p) for p in Path(subs_dir).glob("*")]
+        cleanup: List[str] = []
+        source_kind = "audio"
 
-        best_text = ""
-        best_lang_tag = ""
-        for f in sorted(candidates, key=lambda p: _yt_sub_lang_rank(p.name)):
-            text = _vtt_or_srt_to_text(f)
-            if len(text) >= 200:  # below that, captions are considered useless
-                best_text = text
-                parts = f.stem.split(".")
-                best_lang_tag = parts[1] if len(parts) > 1 else "auto"
-                break
-
-        if best_text:
-            full_text = best_text
-            progress.emit(
-                "subtitles",
-                f"Sous-titres ({best_lang_tag}) utilisés — pas de transcription IA nécessaire",
-                pct=85,
+        if cache_hit:
+            # ── Cache hit: skip YouTube, the proxy and the AI pipeline ──────
+            full_text = (cached.get("transcript") or "").strip()
+            source_kind = cached.get("source") or "audio"
+            detected_language = (
+                (lang or "").strip().lower()
+                or (cached.get("lang") or "").strip().lower()
+                or detect_language(full_text[:1500], fallback="en")
             )
-            log.info("[yt] subtitles used: %s (%d chars)", best_lang_tag, len(full_text))
+            summary = cached.get("summary") or ""
+            if summarize and not summary and source_kind == "audio":
+                # Subtitle rows stay summary-less by design; audio transcripts
+                # get their summary generated lazily on this later hit.
+                progress.emit("cache", "Vidéo déjà traitée — génération de la synthèse manquante…", pct=88)
+                summary = await summarize_transcript(full_text, detected_language, progress)
+                if summary:
+                    await _cache_patch_summary(video_id, summary)
+            await _cache_touch(video_id)
+            progress.emit(
+                "cache",
+                "Transcript servi depuis le cache (aucun téléchargement YouTube)",
+                pct=90,
+            )
+            log.info(
+                "[yt] cache hit video_id=%s source=%s (%d chars)",
+                video_id, source_kind, len(full_text),
+            )
         else:
-            # ── Fallback: same audio pipeline as local uploads ──────────────────
-            progress.emit("download", "Aucun sous-titre exploitable — téléchargement de la piste audio…", pct=15)
-            tmp_path, meta = await asyncio.to_thread(_yt_download)
-            out_dir = meta.get("out_dir")
-            if out_dir:
-                cleanup.extend(str(p) for p in Path(out_dir).glob("*"))
-            cleanup.append(tmp_path)
+            # ── Fast path: subtitles (perfect quality, no IA cost) ─────────────
+            progress.emit("subtitles", "Recherche de sous-titres YouTube…", pct=10)
+            subs_dir = tempfile.mkdtemp(prefix="yt_subs_")
+            candidates = await asyncio.to_thread(_yt_fetch_subtitles, url, subs_dir)
+            cleanup = [str(p) for p in Path(subs_dir).glob("*")]
 
-            progress.emit("probe", "Analyse du fichier…", pct=22)
-            info = probe_audio(tmp_path)
-            chunk_paths = await chunk_audio(tmp_path, info, progress)
-            cleanup.extend(p for p in chunk_paths if p not in cleanup)
+            best_text = ""
+            best_lang_tag = ""
+            for f in sorted(candidates, key=lambda p: _yt_sub_lang_rank(p.name)):
+                text = _vtt_or_srt_to_text(f)
+                if len(text) >= 200:  # below that, captions are considered useless
+                    best_text = text
+                    parts = f.stem.split(".")
+                    best_lang_tag = parts[1] if len(parts) > 1 else "auto"
+                    break
 
-            texts = await transcribe_chunks(chunk_paths, progress)
-            full_text = "\n\n".join(t for t in texts if t).strip()
-            if not full_text:
-                raise HTTPException(status_code=422, detail="Aucun contenu vocal détecté dans la piste.")
+            if best_text:
+                full_text = best_text
+                source_kind = "subtitles"
+                progress.emit(
+                    "subtitles",
+                    f"Sous-titres ({best_lang_tag}) utilisés — pas de transcription IA nécessaire",
+                    pct=85,
+                )
+                log.info("[yt] subtitles used: %s (%d chars)", best_lang_tag, len(full_text))
+            else:
+                # ── Fallback: same audio pipeline as local uploads ──────────────
+                progress.emit("download", "Aucun sous-titre exploitable — téléchargement de la piste audio…", pct=15)
+                tmp_path, meta = await asyncio.to_thread(_yt_download)
+                out_dir = meta.get("out_dir")
+                if out_dir:
+                    cleanup.extend(str(p) for p in Path(out_dir).glob("*"))
+                cleanup.append(tmp_path)
 
-        detected_language = (lang or "").strip().lower() or detect_language(full_text[:1500], fallback="en")
-        if best_text:
-            # Subtitles are already clean, human-written/generated text — the
-            # LLM synthesis adds nothing except latency and cost: skip it.
-            progress.emit("subtitles", "Sous-titres exploités — synthèse IA ignorée", pct=88)
-            summary = ""
-        else:
-            summary = await summarize_transcript(full_text, detected_language, progress) if summarize else ""
+                progress.emit("probe", "Analyse du fichier…", pct=22)
+                info = probe_audio(tmp_path)
+                chunk_paths = await chunk_audio(tmp_path, info, progress)
+                cleanup.extend(p for p in chunk_paths if p not in cleanup)
 
-        pdf_title = (title or "").strip() or await asyncio.to_thread(_yt_fetch_title, url) or "Transcription YouTube"
+                texts = await transcribe_chunks(chunk_paths, progress)
+                full_text = "\n\n".join(t for t in texts if t).strip()
+                if not full_text:
+                    raise HTTPException(status_code=422, detail="Aucun contenu vocal détecté dans la piste.")
+
+            detected_language = (lang or "").strip().lower() or detect_language(full_text[:1500], fallback="en")
+            if best_text:
+                # Subtitles are already clean, human-written/generated text — the
+                # LLM synthesis adds nothing except latency and cost: skip it.
+                progress.emit("subtitles", "Sous-titres exploités — synthèse IA ignorée", pct=88)
+                summary = ""
+            else:
+                summary = await summarize_transcript(full_text, detected_language, progress) if summarize else ""
+
+        pdf_title = (
+            (title or "").strip()
+            or (cached or {}).get("title")
+            or await asyncio.to_thread(_yt_fetch_title, url)
+            or "Transcription YouTube"
+        )
         progress.emit("pdf", "Génération du PDF…", pct=95)
         safe_title = _sanitize_title(pdf_title, "") or "Transcription YouTube"
         pdf_path, pdf_name = generate_pdf(full_text, summary, safe_title, detected_language)
         cleanup.append(pdf_path)
 
+        # Cache successful results only — errors and empty transcripts never
+        # reach this point (emptiness raises earlier; PDF success gates this).
+        if video_id and not cache_hit:
+            await _cache_put(
+                video_id,
+                title=pdf_title,
+                lang=detected_language,
+                source=source_kind,
+                transcript=full_text,
+                summary=summary or None,
+            )
+
         progress.done("PDF prêt")
         log.info(
-            "yt job done in %.1fs | source=%s | lang=%s | summary=%s | %d chars",
-            time.time() - started, "subtitles" if best_text else "audio",
+            "yt job done in %.1fs | source=%s | cache=%s | lang=%s | summary=%s | %d chars",
+            time.time() - started, source_kind, "hit" if cache_hit else "miss",
             detected_language, bool(summary), len(full_text),
         )
 
