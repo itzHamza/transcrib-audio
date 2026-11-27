@@ -59,10 +59,8 @@ subprocess.run = _run_shim
 
 import app  # noqa: E402  (registers fonts + logging config)
 
-# Same cookie injection the production service performs at FastAPI startup.
-app._YT_GLOBAL_ARGS.extend(app._yt_cookie_args())
-if app._YT_GLOBAL_ARGS:
-    print("[env] yt-dlp cookies enabled")
+# Same cookie + proxy setup the production service performs at FastAPI startup.
+app._init_yt_args()
 
 # ── 3. CLI args
 args = [a for a in sys.argv[1:]]

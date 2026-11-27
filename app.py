@@ -24,17 +24,21 @@ and unrelated requests never queue behind a running job).
 """
 
 import asyncio
+import contextlib
+import hashlib
 import json
 import logging
 import math
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, urlparse
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse, urlsplit, urlunsplit
 
 import httpx
 import requests
@@ -90,6 +94,12 @@ SUPABASE_URL = (
     os.getenv("SUPABASE_URL") or os.getenv("NEXT_PUBLIC_SUPABASE_URL") or ""
 ).rstrip("/")
 SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY") or ""
+
+# YouTube download behaviour.
+YT_MAX_ATTEMPTS = max(1, int(os.getenv("YT_MAX_ATTEMPTS") or 3))  # per step
+YT_RETRY_DELAY_SECONDS = float(os.getenv("YT_RETRY_DELAY_SECONDS") or 2)
+YT_COOKIES_WITH_PROXY = (os.getenv("YT_COOKIES_WITH_PROXY") or "0").strip() == "1"
+YTDLP_UPDATE_HOURS = float(os.getenv("YTDLP_UPDATE_HOURS") or 168)  # 0 disables
 
 ALLOWED_EXTENSIONS = {
     ".mp3", ".wav", ".m4a", ".m4b", ".aac", ".ogg", ".oga",
@@ -278,6 +288,7 @@ async def download_audio(url: str, expected_ext: str) -> Tuple[str, Dict[str, An
                     raise HTTPException(status_code=413, detail="Fichier audio trop volumineux (max 500 Mo).")
                 resp.raise_for_status()
                 suffix = expected_ext or Path(url.split("?", 1)[0]).suffix or ".mp3"
+                digest = hashlib.sha256()  # cache key, hashed while writing
                 with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
                     tmp_path = tmp.name
                     downloaded = 0
@@ -286,7 +297,8 @@ async def download_audio(url: str, expected_ext: str) -> Tuple[str, Dict[str, An
                         if downloaded > MAX_FILE_SIZE:
                             raise HTTPException(status_code=413, detail="Fichier audio trop volumineux (max 500 Mo).")
                         tmp.write(chunk)
-            return tmp_path, {"bytes": downloaded}
+                        digest.update(chunk)
+            return tmp_path, {"bytes": downloaded, "sha256": digest.hexdigest()}
         except HTTPException:
             _silent_unlink(tmp_path)
             raise
@@ -894,6 +906,121 @@ def cleanup_files(paths):
         _silent_unlink(p)
 
 
+# ── Audio transcript cache (same Supabase rules as the YouTube cache) ────────
+# The key is the SHA-256 of the file's exact bytes: the same recording is
+# transcribed once whatever its name. Rows are only ever written under the hash
+# THIS service computed from what it downloaded.
+
+AUDIO_CACHE_TABLE = "audio_transcript_cache"
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _clean_sha256(value: Optional[str]) -> Optional[str]:
+    v = (value or "").strip().lower()
+    return v if _SHA256_RE.match(v) else None
+
+
+async def _audio_cache_request(method: str, path: str, **kwargs: Any) -> Optional[httpx.Response]:
+    """One best-effort REST call: a cache problem must never break a job."""
+    if not _cache_ready():
+        return None
+    headers = {**_cache_headers(), **kwargs.pop("headers", {})}
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await client.request(
+                method, f"{SUPABASE_URL}/rest/v1/{path}", headers=headers, **kwargs
+            )
+        if resp.status_code not in (200, 201, 204):
+            log.warning("audio cache %s %s: HTTP %s", method, path, resp.status_code)
+            return None
+        return resp
+    except Exception as exc:
+        log.warning("audio cache %s %s failed: %s", method, path, exc)
+        return None
+
+
+async def _audio_cache_get(sha256: str, columns: str = "*") -> Optional[Dict[str, Any]]:
+    resp = await _audio_cache_request(
+        "GET", AUDIO_CACHE_TABLE,
+        params={"content_sha256": f"eq.{sha256}", "select": columns},
+    )
+    if resp is None:
+        return None
+    try:
+        rows = resp.json()
+    except ValueError:
+        return None
+    return rows[0] if isinstance(rows, list) and rows else None
+
+
+async def _audio_cache_put(sha256: str, row: Dict[str, Any]) -> None:
+    await _audio_cache_request(
+        "POST", AUDIO_CACHE_TABLE,
+        json=[{"content_sha256": sha256, **row}],
+        headers={"Prefer": "resolution=merge-duplicates,return=minimal"},
+    )
+
+
+async def _audio_cache_patch_summary(sha256: str, summary: str, lang: str) -> None:
+    await _audio_cache_request(
+        "PATCH", AUDIO_CACHE_TABLE,
+        params={"content_sha256": f"eq.{sha256}"},
+        json={"summary": summary, "summary_lang": lang},
+        headers={"Prefer": "return=minimal"},
+    )
+
+
+async def _audio_cache_touch(sha256: str) -> None:
+    await _audio_cache_request(
+        "POST", "rpc/touch_audio_transcript_cache", json={"p_sha256": sha256}
+    )
+
+
+_audio_locks: Dict[str, List[Any]] = {}  # sha256 -> [lock, users]
+
+
+@contextlib.asynccontextmanager
+async def _audio_lock(sha256: str):
+    """The same file uploaded twice at once is transcribed once: the second job
+    waits, then finds the cache row."""
+    entry = _audio_locks.setdefault(sha256, [asyncio.Lock(), 0])
+    entry[1] += 1
+    try:
+        async with entry[0]:
+            yield
+    finally:
+        entry[1] -= 1
+        if entry[1] == 0:
+            _audio_locks.pop(sha256, None)
+
+
+async def _audio_from_cache(
+    row: Dict[str, Any],
+    sha256: str,
+    summarize: bool,
+    lang_hint: Optional[str],
+    progress: ProgressReporter,
+) -> Tuple[str, str, str]:
+    """(transcript, summary, language) from a cache row."""
+    text = (row.get("transcript") or "").strip()
+    language = (
+        lang_hint
+        or (row.get("lang") or "").strip().lower()
+        or await asyncio.to_thread(detect_language, text[:1500], "en")
+    )
+    progress.emit("cache", "Cet audio a déjà été transcrit — transcription réutilisée", pct=80)
+    summary = ""
+    if summarize:
+        if row.get("summary") and row.get("summary_lang") == language:
+            summary = row["summary"]
+        else:
+            summary = await summarize_transcript(text, language, progress)
+            if summary:
+                await _audio_cache_patch_summary(sha256, summary, language)
+    await _audio_cache_touch(sha256)
+    return text, summary, language
+
+
 async def process_audio_pipeline(
     url: str,
     summarize: bool,
@@ -901,65 +1028,102 @@ async def process_audio_pipeline(
     title_hint: Optional[str],
     job: Optional[str],
     callback: Optional[str],
+    sha256: Optional[str] = None,
 ) -> Tuple[str, str, str, List[str]]:
-    """Full pipeline; returns (pdf_path, filename, detected_language, cleanup_paths)."""
+    """Full pipeline; returns (pdf_path, filename, detected_language, cleanup_paths).
+
+    `sha256` (computed by the browser) only looks the cache up, so an already
+    transcribed file needs no upload: `url` may then be empty.
+    """
     started = time.time()
     progress = ProgressReporter(job, callback)
     progress.engage()
-
-    suffix = validate_url(url)
-    progress.emit("download", "Téléchargement de l'audio…", pct=5)
-    tmp_path, dl_info = await download_audio(url, suffix)
-    cleanup: List[str] = [tmp_path]
+    lang_hint = (lang_hint or "").strip().lower() or None
+    client_sha = _clean_sha256(sha256)
+    cleanup: List[str] = []
 
     try:
-        if dl_info.get("bytes", 0) > MAX_FILE_SIZE:
-            raise HTTPException(status_code=413, detail="Fichier audio trop volumineux (max 500 Mo).")
-
-        progress.emit("probe", "Analyse du fichier…", pct=15)
-        probe_audio(tmp_path)
-
-        normalized_path, info = await normalize_audio(tmp_path, progress)
-        if normalized_path != tmp_path:
-            cleanup.append(normalized_path)
-
-        chunk_paths = await chunk_audio(normalized_path, info, progress)
-        cleanup.extend([p for p in chunk_paths if p not in cleanup])
-
-        texts = await transcribe_chunks(chunk_paths, progress)
-        full_text = "\n\n".join(t for t in texts if t).strip()
-        if not full_text:
-            raise HTTPException(status_code=422, detail="Aucun contenu vocal détecté dans l'audio.")
-
-        # Language for the summary prompt: client param > API detection (sampled
-        # across the first TWO chunks) > last-resort "en".
-        detected_language = (lang_hint or "").strip().lower()
-        if not detected_language:
-            detected_language = detect_language(
-                "\n".join(texts[:2])[:1500], fallback="en"
+        cache_state = "hit"
+        cached = await _audio_cache_get(client_sha) if client_sha else None
+        if cached:
+            full_text, summary, language = await _audio_from_cache(
+                cached, client_sha, summarize, lang_hint, progress
             )
+        else:
+            if client_sha and not (url or "").strip():
+                raise HTTPException(
+                    status_code=404,
+                    detail="Transcription introuvable. Renvoyez le fichier audio.",
+                )
+            suffix = validate_url(url)
+            progress.emit("download", "Téléchargement de l'audio…", pct=5)
+            tmp_path, dl_info = await download_audio(url, suffix)
+            cleanup.append(tmp_path)
+            content_sha = dl_info["sha256"]
 
-        summary = ""
-        if summarize:
-            summary = await summarize_transcript(full_text, detected_language, progress)
+            async with _audio_lock(content_sha):
+                cached = await _audio_cache_get(content_sha)
+                if cached:
+                    cache_state = "hit-after-download"
+                    full_text, summary, language = await _audio_from_cache(
+                        cached, content_sha, summarize, lang_hint, progress
+                    )
+                else:
+                    cache_state = "miss"
+                    progress.emit("probe", "Analyse du fichier…", pct=15)
+                    probe_audio(tmp_path)
+
+                    normalized_path, info = await normalize_audio(tmp_path, progress)
+                    if normalized_path != tmp_path:
+                        cleanup.append(normalized_path)
+
+                    chunk_paths = await chunk_audio(normalized_path, info, progress)
+                    cleanup.extend([p for p in chunk_paths if p not in cleanup])
+
+                    texts = await transcribe_chunks(chunk_paths, progress)
+                    full_text = "\n\n".join(t for t in texts if t).strip()
+                    if not full_text:
+                        raise HTTPException(status_code=422, detail="Aucun contenu vocal détecté dans l'audio.")
+
+                    # Spoken language (sampled across the first TWO chunks); the
+                    # client's `lang`, when given, decides the summary language.
+                    spoken = await asyncio.to_thread(
+                        detect_language, "\n".join(texts[:2])[:1500], lang_hint or "en"
+                    )
+                    language = lang_hint or spoken
+
+                    summary = ""
+                    if summarize:
+                        summary = await summarize_transcript(full_text, language, progress)
+
+                    await _audio_cache_put(content_sha, {
+                        "byte_size": dl_info["bytes"],
+                        "duration_s": int(info.get("duration") or 0) or None,
+                        "lang": spoken,
+                        "transcript": full_text,
+                        "summary": summary or None,
+                        "summary_lang": language if summary else None,
+                    })
 
         progress.emit("pdf", "Génération du PDF…", pct=95)
-        cleaned_title = _sanitize_title(title_hint, Path(url.split("?", 1)[0]).stem)
-        pdf_path, pdf_name = generate_pdf(full_text, summary, cleaned_title, detected_language)
+        cleaned_title = _sanitize_title(title_hint, Path((url or "").split("?", 1)[0]).stem)
+        pdf_path, pdf_name = generate_pdf(full_text, summary, cleaned_title, language)
         cleanup.append(pdf_path)
 
         progress.done("PDF prêt")
         log.info(
-            "job done in %.1fs | lang=%s | summary=%s | %d chars",
-            time.time() - started, detected_language, bool(summary), len(full_text),
+            "job done in %.1fs | cache=%s | lang=%s | summary=%s | %d chars",
+            time.time() - started, cache_state, language, bool(summary), len(full_text),
         )
-        return pdf_path, pdf_name, detected_language, cleanup
+        return pdf_path, pdf_name, language, cleanup
     except HTTPException as he:
         progress.failed(str(he.detail))
+        cleanup_files(cleanup)
         raise
     except Exception as exc:
         progress.failed("Erreur interne du service audio.")
         log.exception("pipeline failure")
+        cleanup_files(cleanup)
         raise HTTPException(status_code=500, detail="Erreur interne du service audio.") from exc
 
 
@@ -991,6 +1155,7 @@ async def audio_to_pdf(
     title: Optional[str] = None,
     job: Optional[str] = None,
     callback: Optional[str] = None,
+    sha256: Optional[str] = None,
 ):
     pdf_path, pdf_name, _language, cleanup = await process_audio_pipeline(
         url=url,
@@ -999,9 +1164,20 @@ async def audio_to_pdf(
         title_hint=title,
         job=job,
         callback=callback,
+        sha256=sha256,
     )
     background_tasks.add_task(cleanup_files, cleanup)
     return FileResponse(path=pdf_path, filename=pdf_name, media_type="application/pdf")
+
+
+@app.get("/audio-cache")
+async def audio_cache_lookup(sha256: str = ""):
+    """Has this exact file been transcribed already? Lets the app skip the upload."""
+    clean = _clean_sha256(sha256)
+    if not clean:
+        raise HTTPException(status_code=400, detail="Empreinte invalide.")
+    row = await _audio_cache_get(clean, columns="content_sha256")
+    return {"hit": bool(row)}
 
 
 _VTT_META_RE = re.compile(r"^(WEBVTT|Kind:|Language:|NOTE|Identifier:|Style:)")
@@ -1075,7 +1251,7 @@ def _yt_video_id(url: str) -> Optional[str]:
     return v if len(v) == 11 else None
 
 
-def _yt_fetch_subtitles(url: str, out_dir: str) -> List[Path]:
+def _yt_fetch_subtitles(url: str, out_dir: str, runner: Optional["YtRunner"] = None) -> List[Path]:
     """Manual subs first, then auto-generated ones (ar → fr → en preference)."""
     cmd = [
         "yt-dlp", "--skip-download",
@@ -1084,19 +1260,23 @@ def _yt_fetch_subtitles(url: str, out_dir: str) -> List[Path]:
         "--sub-format", "vtt/srt/best",
         "--no-playlist", "--no-warnings", "--quiet",
         "-o", str(Path(out_dir) / "yt.%(ext)s"),
-        *_YT_GLOBAL_ARGS,
         url,
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
-    files = sorted(
-        list(Path(out_dir).glob("yt.*.vtt")) + list(Path(out_dir).glob("yt.*.srt"))
-    )
-    if not files:
-        # Surface WHY YouTube gave nothing (bot-check, unavailable video…)
-        stderr_tail = (proc.stderr or "").strip()[-400:]
-        if stderr_tail:
-            log.warning("[yt] subtitles fetch found nothing: %s", stderr_tail)
-    return files
+
+    def _files() -> List[Path]:
+        return sorted(
+            list(Path(out_dir).glob("yt.*.vtt")) + list(Path(out_dir).glob("yt.*.srt"))
+        )
+
+    try:
+        # A video without captions exits cleanly with no file: that is success.
+        (runner or YtRunner()).run(
+            "subtitles", cmd, timeout=240,
+            succeeded=lambda proc: bool(_files()) or proc.returncode == 0,
+        )
+    except subprocess.TimeoutExpired:
+        log.warning("[yt] subtitles fetch timed out — falling back to audio")
+    return _files()
 
 
 def _yt_fetch_title(url: str) -> Optional[str]:
@@ -1167,26 +1347,198 @@ def _yt_cookie_args() -> List[str]:
     return []
 
 
-def _yt_stderr_hint(stderr: str) -> Optional[str]:
-    """Friendly French hint when YouTube rejects the request."""
+def _yt_classify(stderr: str) -> str:
+    """Why yt-dlp failed — drives the retry decision and the student message."""
     s = (stderr or "").lower()
-    if "sign in to confirm" in s or "not a bot" in s or "confirm you are not a bot" in s or "cookies" in s and "age" in s:
-        return (
-            "YouTube bloque les requêtes depuis cette IP (anti-bot). "
-            "Ajoutez un cookie exporté (YOUTUBE_COOKIES_FILE au format Netscape) puis reconstruisez l'image."
+    if "confirm your age" in s or "age-restricted" in s or "age restricted" in s:
+        return "age"
+    if "not a bot" in s or "sign in to confirm" in s:
+        return "bot"
+    if "407" in s and "proxy" in s:
+        return "proxy_auth"
+    if "http error 403" in s or "403: forbidden" in s:
+        return "forbidden"
+    if "http error 429" in s or "too many requests" in s:
+        return "throttled"
+    if "private video" in s or "video unavailable" in s or "has been removed" in s:
+        return "unavailable"
+    if any(
+        marker in s
+        for marker in (
+            "unable to connect to proxy", "tunnel connection failed", "connection reset",
+            "connection aborted", "remote end closed connection", "timed out",
         )
-    if "403" in s or "banned" in s or "temporarily unavailable" in s:
-        return "Accès YouTube refusé temporairement depuis l'IP du serveur."
+    ):
+        return "network"
+    return "other"
+
+
+# Worth another try from a different IP.
+_YT_RETRYABLE = {"bot", "forbidden", "throttled", "network"}
+
+
+def _yt_stderr_hint(stderr: str) -> Optional[str]:
+    """Friendly French hint when YouTube rejects the request.
+
+    The web app looks for « YouTube bloque » to suggest uploading the audio.
+    """
+    kind = _yt_classify(stderr)
+    if kind in ("bot", "forbidden", "throttled"):
+        return (
+            "YouTube bloque temporairement nos requêtes. "
+            "Réessayez dans quelques minutes ou envoyez directement le fichier audio."
+        )
+    if kind == "age":
+        return (
+            "Cette vidéo est soumise à une limite d'âge. "
+            "Envoyez directement le fichier audio."
+        )
+    if kind == "unavailable":
+        return "Cette vidéo est privée ou indisponible."
     return None
 
 
-_YT_GLOBAL_ARGS: List[str] = []  # populated at startup (cookies)
+def _redact(text: str) -> str:
+    """Never let proxy credentials reach the logs."""
+    return re.sub(r"//[^/@\s]+@", "//***@", text or "")
+
+
+def _yt_error_text(stderr: str) -> str:
+    """yt-dlp's own ERROR lines; the tail alone is often just a library warning."""
+    errors = [ln for ln in (stderr or "").splitlines() if ln.startswith("ERROR:")]
+    return _redact(" | ".join(errors) or (stderr or "").strip())[-500:]
+
+
+_YT_COOKIE_ARGS: List[str] = []  # populated at startup
+_YT_PROXY = ""
+
+
+def _proxy_with_session(proxy_url: str, session_id: str) -> str:
+    """Pins a DataImpulse exit IP (about 30 minutes) by adding `sessid.<id>` to
+    the proxy username. Rotating gateway ports only; any other proxy is returned
+    unchanged. https://docs.dataimpulse.com/proxies/parameters/session-id
+    """
+    try:
+        parts = urlsplit(proxy_url)
+        host, port = (parts.hostname or "").lower(), parts.port
+    except ValueError:
+        return proxy_url
+    if not host.endswith("dataimpulse.com") or port not in (823, 824) or "@" not in parts.netloc:
+        return proxy_url
+    userinfo, hostport = parts.netloc.rsplit("@", 1)
+    user, colon, password = userinfo.partition(":")
+    login, _, params = user.partition("__")
+    kept = [p for p in params.split(";") if p and not p.startswith("sessid.")]
+    user = f"{login}__{';'.join(kept + [f'sessid.{session_id}'])}"
+    return urlunsplit(parts._replace(netloc=f"{user}{colon}{password}@{hostport}"))
+
+
+class YtRunner:
+    """Runs yt-dlp for ONE job: same exit IP for every step, and a new IP when
+    YouTube refuses."""
+
+    def __init__(self, job: str = "-"):
+        self.job = (job or "-")[:8]
+        self.use_session = True
+        # Cookies of one account seen from hundreds of residential IPs look like
+        # a bot, so with a proxy they are kept for age-restricted videos only.
+        self.use_cookies = bool(_YT_COOKIE_ARGS) and (not _YT_PROXY or YT_COOKIES_WITH_PROXY)
+        self.last_error = ""
+        self.rotate()
+
+    def rotate(self) -> None:
+        self.session = uuid.uuid4().hex[:12]
+
+    def args(self) -> List[str]:
+        args: List[str] = list(_YT_COOKIE_ARGS) if self.use_cookies else []
+        if _YT_PROXY:
+            proxy = _proxy_with_session(_YT_PROXY, self.session) if self.use_session else _YT_PROXY
+            args += ["--proxy", proxy, "--retries", "2", "--extractor-retries", "2"]
+        return args
+
+    def run(
+        self,
+        step: str,
+        cmd: List[str],
+        *,
+        timeout: int,
+        succeeded: Callable[["subprocess.CompletedProcess[str]"], bool],
+        reset: Optional[Callable[[], None]] = None,
+    ) -> "subprocess.CompletedProcess[str]":
+        # The URL stays last: options are appended just before it.
+        env = {**os.environ, "PYTHONWARNINGS": "ignore"}
+        attempt = 0
+        while True:
+            attempt += 1
+            if attempt > 1 and reset:
+                reset()
+            proc = subprocess.run(
+                [*cmd[:-1], *self.args(), cmd[-1]],
+                capture_output=True, text=True, timeout=timeout, env=env,
+            )
+            tag = "-" if not (_YT_PROXY and self.use_session) else self.session
+            if succeeded(proc):
+                self.last_error = ""
+                log.info("[yt] [job %s] %s ok attempt=%d session=%s", self.job, step, attempt, tag)
+                return proc
+            kind = _yt_classify(proc.stderr)
+            self.last_error = proc.stderr or ""
+            log.warning(
+                "[yt] [job %s] %s failed attempt=%d session=%s outcome=%s rc=%s: %s",
+                self.job, step, attempt, tag, kind, proc.returncode, _yt_error_text(proc.stderr),
+            )
+            retry = attempt < YT_MAX_ATTEMPTS
+            if kind == "proxy_auth" and self.use_session and retry:
+                # The proxy refused the session username: use the plain one.
+                self.use_session = False
+            elif kind == "age" and _YT_COOKIE_ARGS and not self.use_cookies and retry:
+                self.use_cookies = True
+            elif kind in _YT_RETRYABLE:
+                self.rotate()  # even on the last attempt: the next step starts fresh
+                if not retry:
+                    return proc
+                time.sleep(YT_RETRY_DELAY_SECONDS)
+            else:
+                return proc
+
+
+def _ytdlp_update() -> None:
+    """YouTube changes its player often; an old yt-dlp fails in new ways."""
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--quiet", "--upgrade",
+             "--no-cache-dir", "--disable-pip-version-check", "yt-dlp", "yt-dlp-ejs"],
+            capture_output=True, text=True, timeout=300,
+        )
+        if proc.returncode != 0:
+            log.warning("[yt] yt-dlp update failed: %s", (proc.stderr or "").strip()[-300:])
+            return
+        version = subprocess.run(["yt-dlp", "--version"], capture_output=True, text=True, timeout=60)
+        log.info("[yt] yt-dlp version %s", (version.stdout or "").strip())
+    except Exception as exc:  # never affects the service
+        log.warning("[yt] yt-dlp update failed: %s", exc)
+
+
+async def _ytdlp_update_loop() -> None:
+    while True:
+        await asyncio.to_thread(_ytdlp_update)
+        await asyncio.sleep(YTDLP_UPDATE_HOURS * 3600)
+
+
+_background_tasks: List["asyncio.Task[None]"] = []
+
+
+@app.on_event("startup")
+async def _start_ytdlp_updates() -> None:
+    if YTDLP_UPDATE_HOURS > 0:
+        _background_tasks.append(asyncio.create_task(_ytdlp_update_loop()))
 
 
 @app.on_event("startup")
 def _init_yt_args() -> None:
+    global _YT_PROXY
     cookie_args = _yt_cookie_args()
-    _YT_GLOBAL_ARGS.extend(cookie_args)
+    _YT_COOKIE_ARGS[:] = cookie_args
     if cookie_args:
         log.info("[startup] yt-dlp cookies enabled via %s", cookie_args[-1])
     else:
@@ -1200,11 +1552,15 @@ def _init_yt_args() -> None:
             )
         elif raw:
             log.warning("[startup] YOUTUBE_COOKIES set but could not be written to temp file — cookies DISABLED")
-    proxy = os.getenv("YT_PROXY")
-    if proxy:
-        # Residential proxy (pay-per-GB). NEVER log it — it embeds credentials.
-        _YT_GLOBAL_ARGS.extend(["--proxy", proxy, "--retries", "2", "--extractor-retries", "2"])
-        log.info("[startup] yt-dlp proxy enabled")
+    # Residential proxy (pay-per-GB). NEVER log it — it embeds credentials.
+    _YT_PROXY = (os.getenv("YT_PROXY") or "").strip()
+    if _YT_PROXY:
+        sticky = _proxy_with_session(_YT_PROXY, "check") != _YT_PROXY
+        log.info(
+            "[startup] yt-dlp proxy enabled (one IP per job: %s, cookies with proxy: %s)",
+            "yes" if sticky else "no, not a DataImpulse rotating gateway",
+            "yes" if YT_COOKIES_WITH_PROXY else "only for age-restricted videos",
+        )
 
 
 # ── YouTube transcript cache (Supabase REST, service role) ───────────────────
@@ -1340,6 +1696,8 @@ async def youtube_to_pdf(
     cached = await _cache_get(video_id) if video_id else None
     cache_hit = bool(cached and (cached.get("transcript") or "").strip())
 
+    runner = YtRunner(job or video_id or "-")
+
     def _yt_download() -> Tuple[str, Dict[str, Any]]:
         out_dir = tempfile.mkdtemp(prefix="yt_")
         template = str(Path(out_dir) / "yt.%(ext)s")
@@ -1351,15 +1709,20 @@ async def youtube_to_pdf(
             # switch to "ba[abr<=96]/worstaudio".
             "-f", "worstaudio[abr>=45]/bestaudio",
             "--no-playlist", "--no-progress",
-            "-o", template, url,
+            "-o", template,
             "--max-filesize", str(MAX_FILE_SIZE),
-            *_YT_GLOBAL_ARGS,
+            url,
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+
+        def _clear() -> None:
+            cleanup_files([str(p) for p in Path(out_dir).glob("*")])
+
+        proc = runner.run(
+            "audio", cmd, timeout=600,
+            succeeded=lambda p: p.returncode == 0, reset=_clear,
+        )
         if proc.returncode != 0:
-            stderr_tail = (proc.stderr or "").strip()[-400:]
-            log.warning("[yt] audio download failed rc=%s: %s", proc.returncode, stderr_tail)
-            hint = _yt_stderr_hint(stderr_tail)
+            hint = _yt_stderr_hint(proc.stderr)
             detail = "Impossible de télécharger la piste YouTube."
             if hint:
                 detail = f"{detail} — {hint}"
@@ -1367,6 +1730,7 @@ async def youtube_to_pdf(
         files = sorted(Path(out_dir).glob("yt.*"))
         if not files:
             raise HTTPException(status_code=502, detail="Aucune piste audio récupérée depuis YouTube.")
+        log.info("[yt] [job %s] downloaded %.1f MB", runner.job, files[0].stat().st_size / 1_048_576)
         return str(files[0]), {"out_dir": out_dir}
 
     try:
@@ -1404,7 +1768,7 @@ async def youtube_to_pdf(
             # ── Fast path: subtitles (perfect quality, no IA cost) ─────────────
             progress.emit("subtitles", "Recherche de sous-titres YouTube…", pct=10)
             subs_dir = tempfile.mkdtemp(prefix="yt_subs_")
-            candidates = await asyncio.to_thread(_yt_fetch_subtitles, url, subs_dir)
+            candidates = await asyncio.to_thread(_yt_fetch_subtitles, url, subs_dir, runner)
             cleanup = [str(p) for p in Path(subs_dir).glob("*")]
 
             best_text = ""
