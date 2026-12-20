@@ -86,7 +86,11 @@ SAFE_TRANSCRIBE_BYTES = 24 * 1024 * 1024
 MIN_CHUNK_SECONDS = 90
 SUMMARY_SINGLE_PASS_CHARS = 60_000
 SUMMARY_MODEL = "google/gemini-2.5-flash-lite"
-GROQ_MODEL = "whisper-large-v3"
+GROQ_MODEL = os.getenv("GROQ_MODEL", "whisper-large-v3-turbo")
+GROQ_PROMPT = (
+    "Cours de médecine en français et darija algérienne: "
+    "sémiologie, physiopathologie, diagnostic, traitement, QCM."
+)
 TRANSCRIBE_CONCURRENCY = 5
 
 # YouTube transcript cache (Supabase REST, service-role only — never logged).
@@ -326,34 +330,50 @@ def _silent_unlink(path: Optional[str]) -> None:
 
 async def normalize_audio(input_path: str, progress: ProgressReporter) -> Tuple[str, Dict[str, Any]]:
     """
-    Single ffmpeg pass to 16 kHz mono MP3.
+    Single ffmpeg pass to 16 kHz mono MP3 with long-silence trimming (>2s).
 
     Why: whisper only needs 16 kHz mono → tiny files (≈10 MB per full hour),
+    trimming lecture silences cuts billed Groq audio duration by ~20–30%,
     every codec/container mismatch disappears (AAC, opus, whatever), the 25 MB
     Groq limit stops being a hazard, and downstream `segment copy` slicing is
     always container-safe (MP3).
     """
     out_dir = tempfile.mkdtemp(prefix="norm_")
     out_path = str(Path(out_dir) / "norm.mp3")
-    cmd = [
+    cmd_trimmed = [
+        "ffmpeg", "-y", "-loglevel", "error", "-i", input_path,
+        "-vn", "-ac", "1", "-ar", "16000",
+        "-af", "silenceremove=stop_periods=-1:stop_duration=2:stop_threshold=-40dB",
+        "-c:a", "libmp3lame", "-q:a", "5",
+        out_path,
+    ]
+    cmd_plain = [
         "ffmpeg", "-y", "-loglevel", "error", "-i", input_path,
         "-vn", "-ac", "1", "-ar", "16000",
         "-c:a", "libmp3lame", "-q:a", "5",
         out_path,
     ]
-    progress.emit("normalize", "Conversion audio (16 kHz mono)…", pct=22)
+    progress.emit("normalize", "Conversion audio & suppression des silences (16 kHz mono)…", pct=22)
 
-    def _convert() -> Tuple[bool, str]:
-        return run_ffmpeg_sync(cmd, timeout=900)
+    ok, stderr = await asyncio.to_thread(run_ffmpeg_sync, cmd_trimmed, 900)
+    info: Optional[Dict[str, Any]] = None
+    if ok and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+        try:
+            info = probe_audio(out_path)
+        except HTTPException:
+            info = None
 
-    ok, stderr = await asyncio.to_thread(_convert)
-    if not ok or not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
-        # Fallback: keep original bytes (works for already-clean inputs) and
-        # slice it as-is; validation errors are honored from probe_audio().
-        log.warning("normalize failed, falling back to raw copy: %s", stderr[:300])
-        return input_path, probe_audio(input_path)
+    # Safety fallback: if a very quiet recording got stripped by silenceremove,
+    # retry plain 16 kHz mono MP3 conversion without silence trimming.
+    if info is None:
+        log.warning("silence-trimmed normalize failed/empty, retrying plain normalize: %s", stderr[:300])
+        ok, stderr = await asyncio.to_thread(run_ffmpeg_sync, cmd_plain, 900)
+        if not ok or not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
+            # Final fallback: keep original bytes (works for already-clean inputs)
+            log.warning("normalize failed, falling back to raw copy: %s", stderr[:300])
+            return input_path, probe_audio(input_path)
+        info = probe_audio(out_path)
 
-    info = probe_audio(out_path)  # also validates the result
     progress.emit("normalize", "Conversion terminée", pct=30)
     return out_path, info
 
@@ -428,13 +448,14 @@ async def transcribe_chunks(
                         model=GROQ_MODEL,
                         # No `language=` override: whisper auto-detects per chunk,
                         # which is what mixed Arabic/French/English lectures need.
+                        prompt=GROQ_PROMPT,
                         response_format="text",
                         temperature=0.0,
                     )
                 return (transcription if isinstance(transcription, str) else getattr(transcription, "text", "")) or ""
 
-            # One retry per chunk: covers single-shot API/network blips without
-            # losing transcript content; a chunk that fails twice fails the job.
+            # One retry per chunk for transient network/429/5xx blips only;
+            # never retry deterministic 4xx client errors.
             last_err: Optional[Exception] = None
             text: Optional[str] = None
             for attempt in (0, 1):
@@ -446,12 +467,15 @@ async def transcribe_chunks(
                     break
                 except Exception as exc:
                     message = str(exc)
-                    if "too large" in message.lower() or "payload too large" in message.lower():
+                    status_code = getattr(exc, "status_code", None)
+                    if status_code == 413 or "too large" in message.lower() or "payload too large" in message.lower():
                         raise HTTPException(
                             status_code=422,
                             detail="Un extrait dépasse la taille max de l'API de transcription. Réessayez.",
                         ) from exc
                     last_err = exc
+                    if isinstance(status_code, int) and 400 <= status_code < 500 and status_code != 429:
+                        break
 
             if text is None:
                 fatal.append((idx, str(last_err)))
@@ -1693,9 +1717,6 @@ async def youtube_to_pdf(
     # Cache key: the stable 11-char video ID — never the raw URL (the same
     # video can be linked as watch?v=…, youtu.be/…, /shorts/…, /embed/…).
     video_id = _yt_video_id(url)
-    cached = await _cache_get(video_id) if video_id else None
-    cache_hit = bool(cached and (cached.get("transcript") or "").strip())
-
     runner = YtRunner(job or video_id or "-")
 
     def _yt_download() -> Tuple[str, Dict[str, Any]]:
@@ -1733,113 +1754,124 @@ async def youtube_to_pdf(
         log.info("[yt] [job %s] downloaded %.1f MB", runner.job, files[0].stat().st_size / 1_048_576)
         return str(files[0]), {"out_dir": out_dir}
 
+    cleanup: List[str] = []
     try:
-        cleanup: List[str] = []
         source_kind = "audio"
+        lock_cm = _audio_lock(f"yt:{video_id}") if video_id else contextlib.nullcontext()
 
-        if cache_hit:
-            # ── Cache hit: skip YouTube, the proxy and the AI pipeline ──────
-            full_text = (cached.get("transcript") or "").strip()
-            source_kind = cached.get("source") or "audio"
-            detected_language = (
-                (lang or "").strip().lower()
-                or (cached.get("lang") or "").strip().lower()
-                or detect_language(full_text[:1500], fallback="en")
-            )
-            summary = cached.get("summary") or ""
-            if summarize and not summary and source_kind == "audio":
-                # Subtitle rows stay summary-less by design; audio transcripts
-                # get their summary generated lazily on this later hit.
-                progress.emit("cache", "Vidéo déjà traitée — génération de la synthèse manquante…", pct=88)
-                summary = await summarize_transcript(full_text, detected_language, progress)
-                if summary:
-                    await _cache_patch_summary(video_id, summary)
-            await _cache_touch(video_id)
-            progress.emit(
-                "cache",
-                "Transcript servi depuis le cache (aucun téléchargement YouTube)",
-                pct=90,
-            )
-            log.info(
-                "[yt] cache hit video_id=%s source=%s (%d chars)",
-                video_id, source_kind, len(full_text),
-            )
-        else:
-            # ── Fast path: subtitles (perfect quality, no IA cost) ─────────────
-            progress.emit("subtitles", "Recherche de sous-titres YouTube…", pct=10)
-            subs_dir = tempfile.mkdtemp(prefix="yt_subs_")
-            candidates = await asyncio.to_thread(_yt_fetch_subtitles, url, subs_dir, runner)
-            cleanup = [str(p) for p in Path(subs_dir).glob("*")]
+        async with lock_cm:
+            cached = await _cache_get(video_id) if video_id else None
+            cache_hit = bool(cached and (cached.get("transcript") or "").strip())
 
-            best_text = ""
-            best_lang_tag = ""
-            for f in sorted(candidates, key=lambda p: _yt_sub_lang_rank(p.name)):
-                text = _vtt_or_srt_to_text(f)
-                if len(text) >= 200:  # below that, captions are considered useless
-                    best_text = text
-                    parts = f.stem.split(".")
-                    best_lang_tag = parts[1] if len(parts) > 1 else "auto"
-                    break
-
-            if best_text:
-                full_text = best_text
-                source_kind = "subtitles"
-                progress.emit(
-                    "subtitles",
-                    f"Sous-titres ({best_lang_tag}) utilisés — pas de transcription IA nécessaire",
-                    pct=85,
+            if cache_hit:
+                # ── Cache hit: skip YouTube, the proxy and the AI pipeline ──────
+                full_text = (cached.get("transcript") or "").strip()
+                source_kind = cached.get("source") or "audio"
+                detected_language = (
+                    (lang or "").strip().lower()
+                    or (cached.get("lang") or "").strip().lower()
+                    or detect_language(full_text[:1500], fallback="en")
                 )
-                log.info("[yt] subtitles used: %s (%d chars)", best_lang_tag, len(full_text))
+                summary = cached.get("summary") or ""
+                if summarize and not summary and source_kind == "audio":
+                    # Subtitle rows stay summary-less by design; audio transcripts
+                    # get their summary generated lazily on this later hit.
+                    progress.emit("cache", "Vidéo déjà traitée — génération de la synthèse manquante…", pct=88)
+                    summary = await summarize_transcript(full_text, detected_language, progress)
+                    if summary:
+                        await _cache_patch_summary(video_id, summary)
+                await _cache_touch(video_id)
+                progress.emit(
+                    "cache",
+                    "Transcript servi depuis le cache (aucun téléchargement YouTube)",
+                    pct=90,
+                )
+                log.info(
+                    "[yt] cache hit video_id=%s source=%s (%d chars)",
+                    video_id, source_kind, len(full_text),
+                )
             else:
-                # ── Fallback: same audio pipeline as local uploads ──────────────
-                progress.emit("download", "Aucun sous-titre exploitable — téléchargement de la piste audio…", pct=15)
-                tmp_path, meta = await asyncio.to_thread(_yt_download)
-                out_dir = meta.get("out_dir")
-                if out_dir:
-                    cleanup.extend(str(p) for p in Path(out_dir).glob("*"))
-                cleanup.append(tmp_path)
+                # ── Fast path: subtitles (perfect quality, no IA cost) ─────────────
+                progress.emit("subtitles", "Recherche de sous-titres YouTube…", pct=10)
+                subs_dir = tempfile.mkdtemp(prefix="yt_subs_")
+                candidates = await asyncio.to_thread(_yt_fetch_subtitles, url, subs_dir, runner)
+                cleanup = [str(p) for p in Path(subs_dir).glob("*")]
 
-                progress.emit("probe", "Analyse du fichier…", pct=22)
-                info = probe_audio(tmp_path)
-                chunk_paths = await chunk_audio(tmp_path, info, progress)
-                cleanup.extend(p for p in chunk_paths if p not in cleanup)
+                best_text = ""
+                best_lang_tag = ""
+                for f in sorted(candidates, key=lambda p: _yt_sub_lang_rank(p.name)):
+                    text = _vtt_or_srt_to_text(f)
+                    if len(text) >= 200:  # below that, captions are considered useless
+                        best_text = text
+                        parts = f.stem.split(".")
+                        best_lang_tag = parts[1] if len(parts) > 1 else "auto"
+                        break
 
-                texts = await transcribe_chunks(chunk_paths, progress)
-                full_text = "\n\n".join(t for t in texts if t).strip()
-                if not full_text:
-                    raise HTTPException(status_code=422, detail="Aucun contenu vocal détecté dans la piste.")
+                if best_text:
+                    full_text = best_text
+                    source_kind = "subtitles"
+                    progress.emit(
+                        "subtitles",
+                        f"Sous-titres ({best_lang_tag}) utilisés — pas de transcription IA nécessaire",
+                        pct=85,
+                    )
+                    log.info("[yt] subtitles used: %s (%d chars)", best_lang_tag, len(full_text))
+                else:
+                    # ── Fallback: same audio pipeline as local uploads ──────────────
+                    progress.emit("download", "Aucun sous-titre exploitable — téléchargement de la piste audio…", pct=15)
+                    tmp_path, meta = await asyncio.to_thread(_yt_download)
+                    out_dir = meta.get("out_dir")
+                    if out_dir:
+                        cleanup.extend(str(p) for p in Path(out_dir).glob("*"))
+                    cleanup.append(tmp_path)
 
-            detected_language = (lang or "").strip().lower() or detect_language(full_text[:1500], fallback="en")
-            if best_text:
-                # Subtitles are already clean, human-written/generated text — the
-                # LLM synthesis adds nothing except latency and cost: skip it.
-                progress.emit("subtitles", "Sous-titres exploités — synthèse IA ignorée", pct=88)
-                summary = ""
-            else:
-                summary = await summarize_transcript(full_text, detected_language, progress) if summarize else ""
+                    progress.emit("probe", "Analyse du fichier…", pct=20)
+                    probe_audio(tmp_path)
 
-        pdf_title = (
-            (title or "").strip()
-            or (cached or {}).get("title")
-            or await asyncio.to_thread(_yt_fetch_title, url)
-            or "Transcription YouTube"
-        )
+                    normalized_path, info = await normalize_audio(tmp_path, progress)
+                    if normalized_path != tmp_path:
+                        cleanup.append(normalized_path)
+
+                    chunk_paths = await chunk_audio(normalized_path, info, progress)
+                    cleanup.extend(p for p in chunk_paths if p not in cleanup)
+
+                    texts = await transcribe_chunks(chunk_paths, progress)
+                    full_text = "\n\n".join(t for t in texts if t).strip()
+                    if not full_text:
+                        raise HTTPException(status_code=422, detail="Aucun contenu vocal détecté dans la piste.")
+
+                detected_language = (lang or "").strip().lower() or detect_language(full_text[:1500], fallback="en")
+                if best_text:
+                    # Subtitles are already clean, human-written/generated text — the
+                    # LLM synthesis adds nothing except latency and cost: skip it.
+                    progress.emit("subtitles", "Sous-titres exploités — synthèse IA ignorée", pct=88)
+                    summary = ""
+                else:
+                    summary = await summarize_transcript(full_text, detected_language, progress) if summarize else ""
+
+            pdf_title = (
+                (title or "").strip()
+                or (cached or {}).get("title")
+                or await asyncio.to_thread(_yt_fetch_title, url)
+                or "Transcription YouTube"
+            )
+
+            # Cache successful results inside the lock so waiting duplicate jobs
+            # immediately get a cache hit as soon as the lock releases.
+            if video_id and not cache_hit:
+                await _cache_put(
+                    video_id,
+                    title=pdf_title,
+                    lang=detected_language,
+                    source=source_kind,
+                    transcript=full_text,
+                    summary=summary or None,
+                )
+
         progress.emit("pdf", "Génération du PDF…", pct=95)
         safe_title = _sanitize_title(pdf_title, "") or "Transcription YouTube"
         pdf_path, pdf_name = generate_pdf(full_text, summary, safe_title, detected_language)
         cleanup.append(pdf_path)
-
-        # Cache successful results only — errors and empty transcripts never
-        # reach this point (emptiness raises earlier; PDF success gates this).
-        if video_id and not cache_hit:
-            await _cache_put(
-                video_id,
-                title=pdf_title,
-                lang=detected_language,
-                source=source_kind,
-                transcript=full_text,
-                summary=summary or None,
-            )
 
         progress.done("PDF prêt")
         log.info(
@@ -1852,10 +1884,12 @@ async def youtube_to_pdf(
         return FileResponse(path=pdf_path, filename=pdf_name, media_type="application/pdf")
     except HTTPException as he:
         progress.failed(str(he.detail))
+        cleanup_files(cleanup)
         raise
     except Exception as exc:
         progress.failed("Erreur interne du service audio.")
         log.exception("youtube pipeline failure")
+        cleanup_files(cleanup)
         raise HTTPException(status_code=500, detail="Erreur interne du service audio.") from exc
 
 
