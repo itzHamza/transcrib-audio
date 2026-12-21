@@ -91,6 +91,11 @@ GROQ_PROMPT = (
     "Cours de médecine en français et darija algérienne: "
     "sémiologie, physiopathologie, diagnostic, traitement, QCM."
 )
+# Set GROQ_PROMPT_ENABLED=0 to send no prompt at all.
+GROQ_PROMPT_ENABLED = (os.getenv("GROQ_PROMPT_ENABLED") or "1").strip() != "0"
+# Known-good config (the one used before Dec 20, 2026): a chunk that fails on
+# the primary model/prompt is retried once with it before the job fails.
+GROQ_FALLBACK_MODEL = os.getenv("GROQ_FALLBACK_MODEL", "whisper-large-v3")
 TRANSCRIBE_CONCURRENCY = 5
 
 # YouTube transcript cache (Supabase REST, service-role only — never logged).
@@ -427,7 +432,7 @@ async def transcribe_chunks(
     chunk_paths: List[str],
     progress: ProgressReporter,
 ) -> List[str]:
-    """Groq whisper-large-v3, chunk-level auto language detection,并行 bounded."""
+    """Groq whisper (GROQ_MODEL, fallback GROQ_FALLBACK_MODEL), chunk-level auto language detection, bounded parallelism."""
     if len(chunk_paths) == 1:
         progress.emit("transcribe", "Transcription du document (IA)…", pct=45)
     else:
@@ -441,44 +446,79 @@ async def transcribe_chunks(
 
     async def _one(idx: int, path: str) -> None:
         async with sem:
-            def _call() -> str:
+            def _call(model: str, prompt: Optional[str]) -> str:
+                kwargs: Dict[str, Any] = {
+                    "model": model,
+                    # No `language=` override: whisper auto-detects per chunk,
+                    # which is what mixed Arabic/French/English lectures need.
+                    "response_format": "text",
+                    "temperature": 0.0,
+                }
+                if prompt:
+                    kwargs["prompt"] = prompt
                 with open(path, "rb") as fh:
                     transcription = groq_client.audio.transcriptions.create(
                         file=(Path(path).name, fh.read()),
-                        model=GROQ_MODEL,
-                        # No `language=` override: whisper auto-detects per chunk,
-                        # which is what mixed Arabic/French/English lectures need.
-                        prompt=GROQ_PROMPT,
-                        response_format="text",
-                        temperature=0.0,
+                        **kwargs,
                     )
                 return (transcription if isinstance(transcription, str) else getattr(transcription, "text", "")) or ""
 
-            # One retry per chunk for transient network/429/5xx blips only;
-            # never retry deterministic 4xx client errors.
+            primary = (GROQ_MODEL, GROQ_PROMPT if GROQ_PROMPT_ENABLED else None)
+            fallback = (GROQ_FALLBACK_MODEL, None)
+            # Attempt plan: primary, primary again (transient blips), then the
+            # known-good config. Deterministic 4xx on primary skip straight to
+            # the fallback; auth errors (401/403) stop everything.
+            plan: List[Tuple[str, Optional[str]]] = [primary, primary]
+            if fallback != primary:
+                plan.append(fallback)
+
             last_err: Optional[Exception] = None
             text: Optional[str] = None
-            for attempt in (0, 1):
+            attempt = 0
+            while attempt < len(plan):
+                model, prompt = plan[attempt]
                 if attempt:
                     await asyncio.sleep(2)
                 try:
-                    text = await asyncio.to_thread(_call)
+                    text = await asyncio.to_thread(_call, model, prompt)
+                    if attempt:
+                        log.info(
+                            "transcribe chunk %d/%d ok on attempt %d (model=%s prompt=%s)",
+                            idx + 1, len(chunk_paths), attempt + 1, model, bool(prompt),
+                        )
                     last_err = None
                     break
                 except Exception as exc:
                     message = str(exc)
                     status_code = getattr(exc, "status_code", None)
+                    log.warning(
+                        "transcribe chunk %d/%d failed (attempt %d, model=%s, prompt=%s, size=%d B): %s status=%s %s",
+                        idx + 1, len(chunk_paths), attempt + 1, model, bool(prompt),
+                        os.path.getsize(path) if os.path.exists(path) else -1,
+                        type(exc).__name__, status_code, message[:500],
+                    )
                     if status_code == 413 or "too large" in message.lower() or "payload too large" in message.lower():
                         raise HTTPException(
                             status_code=422,
                             detail="Un extrait dépasse la taille max de l'API de transcription. Réessayez.",
                         ) from exc
                     last_err = exc
-                    if isinstance(status_code, int) and 400 <= status_code < 500 and status_code != 429:
+                    if status_code in (401, 403):
                         break
+                    if (
+                        isinstance(status_code, int)
+                        and 400 <= status_code < 500
+                        and status_code != 429
+                        and plan[attempt] == primary
+                        and fallback != primary
+                    ):
+                        # Same request would fail again: jump to the fallback.
+                        attempt = plan.index(fallback)
+                        continue
+                    attempt += 1
 
             if text is None:
-                fatal.append((idx, str(last_err)))
+                fatal.append((idx, f"{type(last_err).__name__}: {str(last_err)[:300]}"))
             results[idx] = text or ""
             done = sum(1 for r in results[: idx + 1] if r is not None)
             pct = 45 + int(40 * done / len(chunk_paths))
@@ -486,6 +526,10 @@ async def transcribe_chunks(
 
     await asyncio.gather(*[_one(i, p) for i, p in enumerate(chunk_paths)])
     if fatal:
+        log.error(
+            "transcription failed on %d/%d chunks: %s",
+            len(fatal), len(chunk_paths), "; ".join(f"#{i + 1} {e}" for i, e in fatal[:5]),
+        )
         raise HTTPException(
             status_code=502,
             detail="La transcription IA a échoué sur une ou plusieurs tranches. Réessayez dans un instant.",
