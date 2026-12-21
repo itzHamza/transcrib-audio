@@ -91,6 +91,11 @@ GROQ_PROMPT = (
     "Cours de médecine en français et darija algérienne: "
     "sémiologie, physiopathologie, diagnostic, traitement, QCM."
 )
+# Set GROQ_PROMPT_ENABLED=0 to send no prompt at all.
+GROQ_PROMPT_ENABLED = (os.getenv("GROQ_PROMPT_ENABLED") or "1").strip() != "0"
+# Known-good config (the one used before Dec 20, 2026): a chunk that fails on
+# the primary model/prompt is retried once with it before the job fails.
+GROQ_FALLBACK_MODEL = os.getenv("GROQ_FALLBACK_MODEL", "whisper-large-v3")
 TRANSCRIBE_CONCURRENCY = 5
 
 # YouTube transcript cache (Supabase REST, service-role only — never logged).
@@ -328,7 +333,9 @@ def _silent_unlink(path: Optional[str]) -> None:
         pass
 
 
-async def normalize_audio(input_path: str, progress: ProgressReporter) -> Tuple[str, Dict[str, Any]]:
+async def normalize_audio(
+    input_path: str, progress: ProgressReporter, trim_silence: bool = True
+) -> Tuple[str, Dict[str, Any]]:
     """
     Single ffmpeg pass to 16 kHz mono MP3 with long-silence trimming (>2s).
 
@@ -355,8 +362,10 @@ async def normalize_audio(input_path: str, progress: ProgressReporter) -> Tuple[
     ]
     progress.emit("normalize", "Conversion audio & suppression des silences (16 kHz mono)…", pct=22)
 
-    ok, stderr = await asyncio.to_thread(run_ffmpeg_sync, cmd_trimmed, 900)
     info: Optional[Dict[str, Any]] = None
+    ok, stderr = False, "silence trimming disabled"
+    if trim_silence:
+        ok, stderr = await asyncio.to_thread(run_ffmpeg_sync, cmd_trimmed, 900)
     if ok and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
         try:
             info = probe_audio(out_path)
@@ -423,11 +432,40 @@ async def chunk_audio(
     return parts
 
 
+class TranscribeClientError(HTTPException):
+    """Every failed chunk was rejected by Groq with a 4xx (not auth/429):
+    the request itself is the problem, not the network."""
+
+
+async def normalize_chunk_transcribe(
+    tmp_path: str, progress: ProgressReporter, cleanup: List[str]
+) -> List[str]:
+    """normalize → chunk → transcribe, with one last retry on plain (untrimmed)
+    audio when Groq rejects every chunk of the silence-trimmed file."""
+    last_exc: Optional[HTTPException] = None
+    for trim in (True, False):
+        normalized_path, info = await normalize_audio(tmp_path, progress, trim_silence=trim)
+        if normalized_path != tmp_path:
+            cleanup.append(normalized_path)
+        chunk_paths = await chunk_audio(normalized_path, info, progress)
+        cleanup.extend(p for p in chunk_paths if p not in cleanup)
+        try:
+            return await transcribe_chunks(chunk_paths, progress)
+        except TranscribeClientError as exc:
+            last_exc = exc
+            if not trim:
+                break
+            log.warning("Groq rejected the silence-trimmed audio; retrying without silence trimming")
+            progress.emit("normalize", "Nouvel essai sans suppression des silences…", pct=22)
+    assert last_exc is not None
+    raise last_exc
+
+
 async def transcribe_chunks(
     chunk_paths: List[str],
     progress: ProgressReporter,
 ) -> List[str]:
-    """Groq whisper-large-v3, chunk-level auto language detection,并行 bounded."""
+    """Groq whisper (GROQ_MODEL, fallback GROQ_FALLBACK_MODEL), chunk-level auto language detection, bounded parallelism."""
     if len(chunk_paths) == 1:
         progress.emit("transcribe", "Transcription du document (IA)…", pct=45)
     else:
@@ -441,52 +479,97 @@ async def transcribe_chunks(
 
     async def _one(idx: int, path: str) -> None:
         async with sem:
-            def _call() -> str:
+            def _call(model: str, prompt: Optional[str]) -> str:
+                kwargs: Dict[str, Any] = {
+                    "model": model,
+                    # No `language=` override: whisper auto-detects per chunk,
+                    # which is what mixed Arabic/French/English lectures need.
+                    "response_format": "text",
+                    "temperature": 0.0,
+                }
+                if prompt:
+                    kwargs["prompt"] = prompt
                 with open(path, "rb") as fh:
                     transcription = groq_client.audio.transcriptions.create(
                         file=(Path(path).name, fh.read()),
-                        model=GROQ_MODEL,
-                        # No `language=` override: whisper auto-detects per chunk,
-                        # which is what mixed Arabic/French/English lectures need.
-                        prompt=GROQ_PROMPT,
-                        response_format="text",
-                        temperature=0.0,
+                        **kwargs,
                     )
                 return (transcription if isinstance(transcription, str) else getattr(transcription, "text", "")) or ""
 
-            # One retry per chunk for transient network/429/5xx blips only;
-            # never retry deterministic 4xx client errors.
+            primary = (GROQ_MODEL, GROQ_PROMPT if GROQ_PROMPT_ENABLED else None)
+            fallback = (GROQ_FALLBACK_MODEL, None)
+            # Attempt plan: primary, primary again (transient blips), then the
+            # known-good config. Deterministic 4xx on primary skip straight to
+            # the fallback; auth errors (401/403) stop everything.
+            plan: List[Tuple[str, Optional[str]]] = [primary, primary]
+            if fallback != primary:
+                plan.append(fallback)
+
             last_err: Optional[Exception] = None
             text: Optional[str] = None
-            for attempt in (0, 1):
+            attempt = 0
+            while attempt < len(plan):
+                model, prompt = plan[attempt]
                 if attempt:
                     await asyncio.sleep(2)
                 try:
-                    text = await asyncio.to_thread(_call)
+                    text = await asyncio.to_thread(_call, model, prompt)
+                    if attempt:
+                        log.info(
+                            "transcribe chunk %d/%d ok on attempt %d (model=%s prompt=%s)",
+                            idx + 1, len(chunk_paths), attempt + 1, model, bool(prompt),
+                        )
                     last_err = None
                     break
                 except Exception as exc:
                     message = str(exc)
                     status_code = getattr(exc, "status_code", None)
+                    log.warning(
+                        "transcribe chunk %d/%d failed (attempt %d, model=%s, prompt=%s, size=%d B): %s status=%s %s",
+                        idx + 1, len(chunk_paths), attempt + 1, model, bool(prompt),
+                        os.path.getsize(path) if os.path.exists(path) else -1,
+                        type(exc).__name__, status_code, message[:500],
+                    )
                     if status_code == 413 or "too large" in message.lower() or "payload too large" in message.lower():
                         raise HTTPException(
                             status_code=422,
                             detail="Un extrait dépasse la taille max de l'API de transcription. Réessayez.",
                         ) from exc
                     last_err = exc
-                    if isinstance(status_code, int) and 400 <= status_code < 500 and status_code != 429:
+                    if status_code in (401, 403):
                         break
+                    if (
+                        isinstance(status_code, int)
+                        and 400 <= status_code < 500
+                        and status_code != 429
+                        and plan[attempt] == primary
+                        and fallback != primary
+                    ):
+                        # Same request would fail again: jump to the fallback.
+                        attempt = plan.index(fallback)
+                        continue
+                    attempt += 1
 
             if text is None:
-                fatal.append((idx, str(last_err)))
-            results[idx] = text or ""
-            done = sum(1 for r in results[: idx + 1] if r is not None)
+                code = getattr(last_err, "status_code", None)
+                fatal.append((idx, code, f"{type(last_err).__name__}: {str(last_err)[:300]}"))
+                progress.emit("transcribe", f"Tranche {idx + 1}/{len(chunk_paths)} en échec")
+                return
+            results[idx] = text
+            done = sum(1 for r in results if r is not None)
             pct = 45 + int(40 * done / len(chunk_paths))
             progress.emit("transcribe", f"Tranche {done}/{len(chunk_paths)} transcrite", pct=pct)
 
     await asyncio.gather(*[_one(i, p) for i, p in enumerate(chunk_paths)])
     if fatal:
-        raise HTTPException(
+        log.error(
+            "transcription failed on %d/%d chunks: %s",
+            len(fatal), len(chunk_paths), "; ".join(f"#{i + 1} {e}" for i, _c, e in fatal[:5]),
+        )
+        client_only = all(
+            isinstance(c, int) and 400 <= c < 500 and c not in (401, 403, 429) for _i, c, _e in fatal
+        )
+        raise (TranscribeClientError if client_only else HTTPException)(
             status_code=502,
             detail="La transcription IA a échoué sur une ou plusieurs tranches. Réessayez dans un instant.",
         )
@@ -1097,14 +1180,7 @@ async def process_audio_pipeline(
                     progress.emit("probe", "Analyse du fichier…", pct=15)
                     probe_audio(tmp_path)
 
-                    normalized_path, info = await normalize_audio(tmp_path, progress)
-                    if normalized_path != tmp_path:
-                        cleanup.append(normalized_path)
-
-                    chunk_paths = await chunk_audio(normalized_path, info, progress)
-                    cleanup.extend([p for p in chunk_paths if p not in cleanup])
-
-                    texts = await transcribe_chunks(chunk_paths, progress)
+                    texts = await normalize_chunk_transcribe(tmp_path, progress, cleanup)
                     full_text = "\n\n".join(t for t in texts if t).strip()
                     if not full_text:
                         raise HTTPException(status_code=422, detail="Aucun contenu vocal détecté dans l'audio.")
@@ -1828,14 +1904,7 @@ async def youtube_to_pdf(
                     progress.emit("probe", "Analyse du fichier…", pct=20)
                     probe_audio(tmp_path)
 
-                    normalized_path, info = await normalize_audio(tmp_path, progress)
-                    if normalized_path != tmp_path:
-                        cleanup.append(normalized_path)
-
-                    chunk_paths = await chunk_audio(normalized_path, info, progress)
-                    cleanup.extend(p for p in chunk_paths if p not in cleanup)
-
-                    texts = await transcribe_chunks(chunk_paths, progress)
+                    texts = await normalize_chunk_transcribe(tmp_path, progress, cleanup)
                     full_text = "\n\n".join(t for t in texts if t).strip()
                     if not full_text:
                         raise HTTPException(status_code=422, detail="Aucun contenu vocal détecté dans la piste.")
