@@ -450,9 +450,10 @@ class TranscribeClientError(HTTPException):
 
 async def normalize_chunk_transcribe(
     tmp_path: str, progress: ProgressReporter, cleanup: List[str]
-) -> List[str]:
+) -> Tuple[List[str], Dict[str, Any]]:
     """normalize → chunk → transcribe, with one last retry on plain (untrimmed)
-    audio when Groq rejects every chunk of the silence-trimmed file."""
+    audio when Groq rejects every chunk of the silence-trimmed file.
+    Returns (chunk texts, probe info of the audio that was transcribed)."""
     last_exc: Optional[HTTPException] = None
     for trim in (True, False):
         normalized_path, info = await normalize_audio(tmp_path, progress, trim_silence=trim)
@@ -461,7 +462,7 @@ async def normalize_chunk_transcribe(
         chunk_paths = await chunk_audio(normalized_path, info, progress)
         cleanup.extend(p for p in chunk_paths if p not in cleanup)
         try:
-            return await transcribe_chunks(chunk_paths, progress)
+            return await transcribe_chunks(chunk_paths, progress), info
         except TranscribeClientError as exc:
             last_exc = exc
             if not trim:
@@ -1200,7 +1201,7 @@ async def process_audio_pipeline(
                     progress.emit("probe", "Analyse du fichier…", pct=15)
                     probe_audio(tmp_path)
 
-                    texts = await normalize_chunk_transcribe(tmp_path, progress, cleanup)
+                    texts, info = await normalize_chunk_transcribe(tmp_path, progress, cleanup)
                     full_text = "\n\n".join(t for t in texts if t).strip()
                     if not full_text:
                         raise HTTPException(status_code=422, detail="Aucun contenu vocal détecté dans l'audio.")
@@ -1924,7 +1925,7 @@ async def youtube_to_pdf(
                     progress.emit("probe", "Analyse du fichier…", pct=20)
                     probe_audio(tmp_path)
 
-                    texts = await normalize_chunk_transcribe(tmp_path, progress, cleanup)
+                    texts, info = await normalize_chunk_transcribe(tmp_path, progress, cleanup)
                     full_text = "\n\n".join(t for t in texts if t).strip()
                     if not full_text:
                         raise HTTPException(status_code=422, detail="Aucun contenu vocal détecté dans la piste.")
