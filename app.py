@@ -360,7 +360,12 @@ async def normalize_audio(
         "-c:a", "libmp3lame", "-q:a", "5",
         out_path,
     ]
-    progress.emit("normalize", "Conversion audio & suppression des silences (16 kHz mono)…", pct=22)
+    progress.emit(
+        "normalize",
+        "Conversion audio & suppression des silences (16 kHz mono)…" if trim_silence
+        else "Conversion audio (16 kHz mono)…",
+        pct=22,
+    )
 
     info: Optional[Dict[str, Any]] = None
     ok, stderr = False, "silence trimming disabled"
@@ -432,6 +437,12 @@ async def chunk_audio(
     return parts
 
 
+def _is_groq_account_block(exc: Exception) -> bool:
+    """Groq answers 400 `spend_limit_reached` when a spend alert blocks the org."""
+    text = str(exc).lower()
+    return "spend_limit_reached" in text or "blocked api access" in text
+
+
 class TranscribeClientError(HTTPException):
     """Every failed chunk was rejected by Groq with a 4xx (not auth/429):
     the request itself is the problem, not the network."""
@@ -476,6 +487,7 @@ async def transcribe_chunks(
     sem = asyncio.Semaphore(TRANSCRIBE_CONCURRENCY)
     results: List[Optional[str]] = [None] * len(chunk_paths)
     fatal: list = []
+    account_blocked: List[str] = []
 
     async def _one(idx: int, path: str) -> None:
         async with sem:
@@ -536,7 +548,9 @@ async def transcribe_chunks(
                             detail="Un extrait dépasse la taille max de l'API de transcription. Réessayez.",
                         ) from exc
                     last_err = exc
-                    if status_code in (401, 403):
+                    if status_code in (401, 403) or _is_groq_account_block(exc):
+                        # Key/billing problem: every retry would fail the same way.
+                        account_blocked.append(message[:300])
                         break
                     if (
                         isinstance(status_code, int)
@@ -566,6 +580,12 @@ async def transcribe_chunks(
             "transcription failed on %d/%d chunks: %s",
             len(fatal), len(chunk_paths), "; ".join(f"#{i + 1} {e}" for i, _c, e in fatal[:5]),
         )
+        if account_blocked:
+            log.error("Groq account blocked (key or billing) — fix it in the Groq console: %s", account_blocked[0])
+            raise HTTPException(
+                status_code=503,
+                detail="Le service de transcription est temporairement indisponible. Réessayez plus tard.",
+            )
         client_only = all(
             isinstance(c, int) and 400 <= c < 500 and c not in (401, 403, 429) for _i, c, _e in fatal
         )
