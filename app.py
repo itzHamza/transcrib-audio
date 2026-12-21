@@ -333,7 +333,9 @@ def _silent_unlink(path: Optional[str]) -> None:
         pass
 
 
-async def normalize_audio(input_path: str, progress: ProgressReporter) -> Tuple[str, Dict[str, Any]]:
+async def normalize_audio(
+    input_path: str, progress: ProgressReporter, trim_silence: bool = True
+) -> Tuple[str, Dict[str, Any]]:
     """
     Single ffmpeg pass to 16 kHz mono MP3 with long-silence trimming (>2s).
 
@@ -360,8 +362,10 @@ async def normalize_audio(input_path: str, progress: ProgressReporter) -> Tuple[
     ]
     progress.emit("normalize", "Conversion audio & suppression des silences (16 kHz mono)…", pct=22)
 
-    ok, stderr = await asyncio.to_thread(run_ffmpeg_sync, cmd_trimmed, 900)
     info: Optional[Dict[str, Any]] = None
+    ok, stderr = False, "silence trimming disabled"
+    if trim_silence:
+        ok, stderr = await asyncio.to_thread(run_ffmpeg_sync, cmd_trimmed, 900)
     if ok and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
         try:
             info = probe_audio(out_path)
@@ -426,6 +430,35 @@ async def chunk_audio(
     if not parts:
         raise HTTPException(status_code=500, detail="Erreur interne pendant le découpage audio.")
     return parts
+
+
+class TranscribeClientError(HTTPException):
+    """Every failed chunk was rejected by Groq with a 4xx (not auth/429):
+    the request itself is the problem, not the network."""
+
+
+async def normalize_chunk_transcribe(
+    tmp_path: str, progress: ProgressReporter, cleanup: List[str]
+) -> List[str]:
+    """normalize → chunk → transcribe, with one last retry on plain (untrimmed)
+    audio when Groq rejects every chunk of the silence-trimmed file."""
+    last_exc: Optional[HTTPException] = None
+    for trim in (True, False):
+        normalized_path, info = await normalize_audio(tmp_path, progress, trim_silence=trim)
+        if normalized_path != tmp_path:
+            cleanup.append(normalized_path)
+        chunk_paths = await chunk_audio(normalized_path, info, progress)
+        cleanup.extend(p for p in chunk_paths if p not in cleanup)
+        try:
+            return await transcribe_chunks(chunk_paths, progress)
+        except TranscribeClientError as exc:
+            last_exc = exc
+            if not trim:
+                break
+            log.warning("Groq rejected the silence-trimmed audio; retrying without silence trimming")
+            progress.emit("normalize", "Nouvel essai sans suppression des silences…", pct=22)
+    assert last_exc is not None
+    raise last_exc
 
 
 async def transcribe_chunks(
@@ -518,9 +551,12 @@ async def transcribe_chunks(
                     attempt += 1
 
             if text is None:
-                fatal.append((idx, f"{type(last_err).__name__}: {str(last_err)[:300]}"))
-            results[idx] = text or ""
-            done = sum(1 for r in results[: idx + 1] if r is not None)
+                code = getattr(last_err, "status_code", None)
+                fatal.append((idx, code, f"{type(last_err).__name__}: {str(last_err)[:300]}"))
+                progress.emit("transcribe", f"Tranche {idx + 1}/{len(chunk_paths)} en échec")
+                return
+            results[idx] = text
+            done = sum(1 for r in results if r is not None)
             pct = 45 + int(40 * done / len(chunk_paths))
             progress.emit("transcribe", f"Tranche {done}/{len(chunk_paths)} transcrite", pct=pct)
 
@@ -528,9 +564,12 @@ async def transcribe_chunks(
     if fatal:
         log.error(
             "transcription failed on %d/%d chunks: %s",
-            len(fatal), len(chunk_paths), "; ".join(f"#{i + 1} {e}" for i, e in fatal[:5]),
+            len(fatal), len(chunk_paths), "; ".join(f"#{i + 1} {e}" for i, _c, e in fatal[:5]),
         )
-        raise HTTPException(
+        client_only = all(
+            isinstance(c, int) and 400 <= c < 500 and c not in (401, 403, 429) for _i, c, _e in fatal
+        )
+        raise (TranscribeClientError if client_only else HTTPException)(
             status_code=502,
             detail="La transcription IA a échoué sur une ou plusieurs tranches. Réessayez dans un instant.",
         )
@@ -1141,14 +1180,7 @@ async def process_audio_pipeline(
                     progress.emit("probe", "Analyse du fichier…", pct=15)
                     probe_audio(tmp_path)
 
-                    normalized_path, info = await normalize_audio(tmp_path, progress)
-                    if normalized_path != tmp_path:
-                        cleanup.append(normalized_path)
-
-                    chunk_paths = await chunk_audio(normalized_path, info, progress)
-                    cleanup.extend([p for p in chunk_paths if p not in cleanup])
-
-                    texts = await transcribe_chunks(chunk_paths, progress)
+                    texts = await normalize_chunk_transcribe(tmp_path, progress, cleanup)
                     full_text = "\n\n".join(t for t in texts if t).strip()
                     if not full_text:
                         raise HTTPException(status_code=422, detail="Aucun contenu vocal détecté dans l'audio.")
@@ -1872,14 +1904,7 @@ async def youtube_to_pdf(
                     progress.emit("probe", "Analyse du fichier…", pct=20)
                     probe_audio(tmp_path)
 
-                    normalized_path, info = await normalize_audio(tmp_path, progress)
-                    if normalized_path != tmp_path:
-                        cleanup.append(normalized_path)
-
-                    chunk_paths = await chunk_audio(normalized_path, info, progress)
-                    cleanup.extend(p for p in chunk_paths if p not in cleanup)
-
-                    texts = await transcribe_chunks(chunk_paths, progress)
+                    texts = await normalize_chunk_transcribe(tmp_path, progress, cleanup)
                     full_text = "\n\n".join(t for t in texts if t).strip()
                     if not full_text:
                         raise HTTPException(status_code=422, detail="Aucun contenu vocal détecté dans la piste.")
